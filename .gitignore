@@ -1,0 +1,31 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+.Python
+venv/
+env/
+.venv/
+*.egg-info/
+dist/
+build/
+
+# Gradio 暫存
+gradio_cached_examples/
+flagged/
+*.tmp
+
+# 編輯器
+.vscode/
+.idea/
+*.swp
+*~
+
+# 系統檔
+.DS_Store
+Thumbs.db
+
+# 敏感資料（確保草稿不進 git）
+*.draft.txt
+*.secret.*
