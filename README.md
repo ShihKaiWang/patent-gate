@@ -1,3 +1,15 @@
+---
+title: 專利任意門 Patent Gateway
+emoji: 🚪
+colorFrom: blue
+colorTo: indigo
+sdk: gradio
+sdk_version: "4.44.0"
+app_file: app.py
+pinned: true
+license: mit
+---
+
 # 🚪 專利任意門 Patent Gateway
 
 > **2026 NextWave：AI法創黑客松** ｜ 多拉AI夢團隊
