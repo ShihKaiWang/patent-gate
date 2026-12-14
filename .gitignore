@@ -29,3 +29,15 @@ Thumbs.db
 # 敏感資料（確保草稿不進 git）
 *.draft.txt
 *.secret.*
+
+# 工具執行檔
+cloudflared.exe
+ngrok.exe
+ngrok.zip
+
+# 向量庫（體積大，使用者自行執行 build_db.py 產生）
+vector_store.pkl
+chroma_db/
+
+# 除錯腳本
+debug_rag.py
