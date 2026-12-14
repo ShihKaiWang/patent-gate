@@ -1,10 +1,12 @@
 # -*- coding: utf-8 -*-
 """
-專利任意門 — Patent Gateway
-可立即運行的完整功能版 Gradio App
+專利任意門 — Patent Gateway  v2.0
+新增：RAG 法規問答頁籤（向量資料庫 + 本地 LLM）
+
+啟動前請先建構向量資料庫：
+    python build_db.py
 
 啟動方式：
-    pip install -r requirements.txt
     python app.py
 """
 
@@ -14,11 +16,12 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "src"))
 
 import gradio as gr
 
-from templates      import get_template, get_patent_info_md, PATENT_INFO
-from rules_engine   import check_all, format_issues
-from prior_art_db   import search_prior_art, format_prior_art_md
-from reclassify     import analyze_reclassify, format_reclassify_md
+from templates       import get_template, get_patent_info_md
+from rules_engine    import check_all, format_issues
+from prior_art_db    import search_prior_art, format_prior_art_md
+from reclassify      import analyze_reclassify, format_reclassify_md
 from risk_assessment import assess_all, format_risk_md
+from rag_query       import query_rag, query_rag_no_llm, is_db_ready
 
 # ── 常數 ──────────────────────────────────────────────────────
 PATENT_CHOICES = {
@@ -27,75 +30,55 @@ PATENT_CHOICES = {
     "🎨 設計專利": "design",
 }
 
-DISCLAIMER = """
+DISCLAIMER = """\
 > **免責聲明**：本工具為輔助撰寫工具，不提供法律意見，不能取代合格專利師之專業服務。
 > 所有偵錯結果與風險評估僅供參考，實際申請前請至[智慧財產局](https://www.tipo.gov.tw/)確認最新規定，
 > 並視需要諮詢[專利師公會](https://www.paa.org.tw/)認證之專利師。
 """
 
+# 常見問題範例
+EXAMPLE_QUESTIONS = [
+    "新型專利和發明專利的差異是什麼？",
+    "摘要的字數上限是多少？",
+    "附屬項引用應該用什麼格式？",
+    "什麼情況會喪失新穎性？",
+    "一案兩請是什麼意思？",
+    "設計專利的保護期限是幾年？",
+    "請求項的獨立項和附屬項有什麼不同？",
+    "元件標號在說明書和請求項之間不一致會怎樣？",
+]
+
 # ══════════════════════════════════════════════════════════════
-#  核心回呼函式
+#  原有功能回呼（維持不變）
 # ══════════════════════════════════════════════════════════════
 
 def on_patent_type_change(choice: str):
-    """選擇專利類型 → 更新說明 + 載入模板"""
     ptype = PATENT_CHOICES.get(choice, "invention")
-    info_md = get_patent_info_md(ptype)
-    template = get_template(ptype)
-    return info_md, template
-
+    return get_patent_info_md(ptype), get_template(ptype)
 
 def on_load_template(choice: str, current_text: str):
-    """載入模板按鈕 → 覆蓋編輯區（詢問確認交給 Gradio 前端）"""
     ptype = PATENT_CHOICES.get(choice, "invention")
     return get_template(ptype)
 
-
 def on_realtime_check(choice: str, text: str):
-    """即時偵錯（規則引擎）"""
     if not text or len(text.strip()) < 20:
         return "（請輸入草稿內容…）", "（請輸入草稿內容…）"
-    ptype = PATENT_CHOICES.get(choice, "invention")
-
-    # 規則偵錯
-    issues = check_all(ptype, text)
-    issues_md = format_issues(issues)
-
-    # 前案導航（逐行觸發，只用前300字避免卡頓）
-    snippet = text[:300]
-    prior = search_prior_art(snippet, top_k=3)
-    prior_md = format_prior_art_md(prior)
-
-    return issues_md, prior_md
-
+    ptype   = PATENT_CHOICES.get(choice, "invention")
+    issues  = check_all(ptype, text)
+    prior   = search_prior_art(text[:300], top_k=3)
+    return format_issues(issues), format_prior_art_md(prior)
 
 def on_full_analysis(choice: str, text: str):
-    """完稿全文分析：三要件風險 + 改請建議"""
     if not text or len(text.strip()) < 50:
         return "（請先輸入草稿內容再執行完稿分析。）", "（請先輸入草稿內容。）"
-    ptype = PATENT_CHOICES.get(choice, "invention")
-
-    # 前案
-    prior = search_prior_art(text, top_k=3)
-
-    # 三要件
-    risk_results = assess_all(ptype, text, prior)
-    risk_md = format_risk_md(risk_results)
-
-    # 改請建議
-    reclassify = analyze_reclassify(ptype, text)
-    reclassify_md = format_reclassify_md(reclassify)
-
-    # 前案詳細
-    prior_md = format_prior_art_md(prior)
-
-    full_prior_md = prior_md + "\n\n" + reclassify_md
-
-    return risk_md, full_prior_md
-
+    ptype      = PATENT_CHOICES.get(choice, "invention")
+    prior      = search_prior_art(text, top_k=3)
+    risk_md    = format_risk_md(assess_all(ptype, text, prior))
+    reclassify = format_reclassify_md(analyze_reclassify(ptype, text))
+    prior_md   = format_prior_art_md(prior)
+    return risk_md, prior_md + "\n\n" + reclassify
 
 def on_copy_suggestion(choice: str):
-    """取得該類型的合規句型範例"""
     ptype = PATENT_CHOICES.get(choice, "invention")
     suggestions = {
         "invention": [
@@ -117,177 +100,268 @@ def on_copy_suggestion(choice: str):
 
 
 # ══════════════════════════════════════════════════════════════
-#  Gradio UI 建構
+#  RAG 法規問答回呼
 # ══════════════════════════════════════════════════════════════
 
-CSS = """
-.patent-title { font-size: 2em; font-weight: bold; text-align: center; color: #2563eb; margin-bottom: 0.2em; }
-.patent-sub   { text-align: center; color: #6b7280; margin-bottom: 1em; }
-.section-label { font-weight: bold; color: #374151; }
-.red-light    { color: #dc2626; }
-.yellow-light { color: #d97706; }
-.green-light  { color: #16a34a; }
-footer { display: none !important; }
-"""
+def on_rag_ask(question: str, use_llm: bool, history: list):
+    """RAG 問答主函式"""
+    if not question or not question.strip():
+        return history, "", "（請輸入問題）"
+
+    history = history or []
+
+    # 檢查資料庫狀態
+    if not is_db_ready():
+        answer = (
+            "⚠️ **向量資料庫尚未建構**\n\n"
+            "請先在終端機執行：\n```\npython build_db.py\n```\n"
+            "約需 5~15 分鐘，建構完成後即可使用法規問答功能。"
+        )
+        history.append([question, answer])
+        return history, "", "資料庫未建構"
+
+    # 執行查詢
+    if use_llm:
+        answer, sources = query_rag(question)
+    else:
+        answer, sources = query_rag_no_llm(question)
+
+    history.append([question, answer])
+    return history, "", sources
+
+
+def on_example_click(example: str):
+    """點擊範例問題 → 填入輸入框"""
+    return example
+
+
+def get_db_status() -> str:
+    """回傳資料庫狀態說明"""
+    if is_db_ready():
+        return "✅ 向量資料庫已就緒，可使用法規問答"
+    return "⚠️ 向量資料庫未建構，請執行 `python build_db.py`"
+
+
+# ══════════════════════════════════════════════════════════════
+#  Gradio UI
+# ══════════════════════════════════════════════════════════════
 
 def build_app():
-    with gr.Blocks(title="專利任意門 Patent Gateway") as demo:
+    with gr.Blocks(title="專利任意門 Patent Gateway v2") as demo:
 
-        # ── 標題列 ───────────────────────────────────────────
+        # ── 標題 ─────────────────────────────────────────────
         gr.HTML("""
-        <div class='patent-title'>🚪 專利任意門 Patent Gateway</div>
-        <div class='patent-sub'>人主 AI 輔・地端保密・三類專利一站導航</div>
+        <div style='font-size:2em;font-weight:bold;text-align:center;color:#2563eb;margin-bottom:0.2em'>
+            🚪 專利任意門 Patent Gateway
+        </div>
+        <div style='text-align:center;color:#6b7280;margin-bottom:1em'>
+            人主 AI 輔・地端保密・三類專利一站導航
+        </div>
         """)
-
         gr.Markdown(DISCLAIMER)
 
-        # ── 步驟一：選擇專利類型 ─────────────────────────────
-        with gr.Row():
-            with gr.Column(scale=1):
-                gr.Markdown("### 步驟一：選擇專利類型")
-                patent_choice = gr.Radio(
-                    choices=list(PATENT_CHOICES.keys()),
-                    value="💡 發明專利",
-                    label="專利類型",
-                    info="游標懸停各選項可看差異說明",
-                )
-                load_btn = gr.Button("📄 載入官方模板", variant="primary", size="sm")
+        # ══════════════════════════════════════════════════════
+        #  頁籤
+        # ══════════════════════════════════════════════════════
+        with gr.Tabs():
 
-            with gr.Column(scale=2):
-                patent_info_md = gr.Markdown(
-                    value=get_patent_info_md("invention"),
-                    label="類型說明",
-                )
+            # ────────────────────────────────────────────────
+            #  頁籤一：撰寫助手（原有功能）
+            # ────────────────────────────────────────────────
+            with gr.TabItem("📝 撰寫助手"):
 
-        gr.Markdown("---")
+                with gr.Row():
+                    with gr.Column(scale=1):
+                        gr.Markdown("### 步驟一：選擇專利類型")
+                        patent_choice = gr.Radio(
+                            choices=list(PATENT_CHOICES.keys()),
+                            value="💡 發明專利",
+                            label="專利類型",
+                        )
+                        load_btn = gr.Button("📄 載入官方模板", variant="primary", size="sm")
+                    with gr.Column(scale=2):
+                        patent_info_md = gr.Markdown(value=get_patent_info_md("invention"))
 
-        # ── 步驟二：撰寫草稿 ─────────────────────────────────
-        gr.Markdown("### 步驟二：撰寫草稿（即時偵錯）")
-        gr.Markdown(
-            "輸入草稿後，系統自動偵測格式錯誤與標號問題，並推送相似前案。"
-            "點擊「載入官方模板」可取得法定格式框架。"
-        )
+                gr.Markdown("---")
+                gr.Markdown("### 步驟二：撰寫草稿（即時偵錯）")
 
-        with gr.Row():
-            with gr.Column(scale=3):
-                draft_text = gr.Textbox(
-                    value="",
-                    label="📝 草稿編輯區",
-                    placeholder="請在此輸入或貼上您的專利說明書草稿…\n\n（點擊左上方「載入官方模板」取得標準格式框架）",
-                    lines=25,
-                    max_lines=60,
-                )
-                word_count = gr.Markdown("字數：0")
+                with gr.Row():
+                    with gr.Column(scale=3):
+                        draft_text = gr.Textbox(
+                            value="",
+                            label="📝 草稿編輯區",
+                            placeholder="請在此輸入或貼上您的專利說明書草稿…\n\n（點擊「載入官方模板」取得標準格式框架）",
+                            lines=25,
+                            max_lines=60,
+                        )
+                        word_count = gr.Markdown("字數：0")
+                    with gr.Column(scale=2):
+                        gr.Markdown("#### 🔴 即時偵錯結果")
+                        issues_output = gr.Markdown("（請輸入草稿內容…）")
+                        gr.Markdown("#### 🔵 相似前案推送")
+                        prior_art_realtime = gr.Markdown("（請輸入草稿內容…）")
 
-            with gr.Column(scale=2):
-                gr.Markdown("#### 🔴 即時偵錯結果")
-                issues_output = gr.Markdown(
-                    value="（請輸入草稿內容…）",
-                    label="偵錯結果",
-                )
-                gr.Markdown("#### 🔵 相似前案推送")
-                prior_art_realtime = gr.Markdown(
-                    value="（請輸入草稿內容…）",
-                    label="前案",
-                )
+                with gr.Accordion("💬 合規句型範例（點擊展開）", open=False):
+                    suggestions_md = gr.Markdown(value=on_copy_suggestion("💡 發明專利"))
 
-        # 合規句型建議
-        with gr.Accordion("💬 合規句型範例（點擊展開）", open=False):
-            suggestions_md = gr.Markdown(value=on_copy_suggestion("💡 發明專利"))
+                gr.Markdown("---")
+                gr.Markdown("### 步驟三：完稿全文分析")
+                analyze_btn = gr.Button("🔍 執行完稿分析（三要件 + 改請診斷）", variant="primary")
 
-        gr.Markdown("---")
+                with gr.Row():
+                    with gr.Column():
+                        gr.Markdown("#### ⚖️ 三要件風險燈號")
+                        risk_output = gr.Markdown("（尚未執行分析）")
+                    with gr.Column():
+                        gr.Markdown("#### 🔄 改請建議 ＋ 前案詳細")
+                        reclassify_output = gr.Markdown("（尚未執行分析）")
 
-        # ── 步驟三：完稿全文分析 ─────────────────────────────
-        gr.Markdown("### 步驟三：完稿全文分析")
-        gr.Markdown(
-            "草稿完成後點擊下方按鈕，執行三要件風險評估、改請建議與完整前案比對。"
-        )
-
-        analyze_btn = gr.Button("🔍 執行完稿分析（三要件 + 改請診斷）", variant="primary")
-
-        with gr.Row():
-            with gr.Column():
-                gr.Markdown("#### ⚖️ 三要件風險燈號")
-                risk_output = gr.Markdown(value="（尚未執行分析）")
-
-            with gr.Column():
-                gr.Markdown("#### 🔄 改請建議 ＋ 前案詳細")
-                reclassify_output = gr.Markdown(value="（尚未執行分析）")
-
-        gr.Markdown("---")
-
-        # ── 步驟四：專業轉介 ─────────────────────────────────
-        with gr.Accordion("📋 步驟四：高風險情境 — 專業轉介資訊", open=False):
-            gr.Markdown("""
+                gr.Markdown("---")
+                with gr.Accordion("📋 步驟四：高風險情境 — 專業轉介資訊", open=False):
+                    gr.Markdown("""
 ### 何時應諮詢專利師？
+- 🔴 **三要件任一紅燈**
+- 🔄 **出現改請建議**
+- 📋 **涉及複雜跨國布局**
+- ⚖️ **新型行使權利前**（需取得技術報告，專利法第115條）
+- 📝 **收到審查意見通知**
 
-下列情況建議攜稿諮詢合格專利師：
-
-- 🔴 **三要件任一紅燈**：進步性、新穎性或產業利用性有疑慮
-- 🔄 **改請建議出現**：涉及一案兩請、改請類型決策
-- 📋 **涉及複雜技術布局**：多件申請、跨國申請、競爭對手迴避設計
-- ⚖️ **行使權利前（新型）**：依法需先取得技術報告（專利法第115條）
-- 📝 **收到審查意見通知**：申復答辯涉及實質判斷，專業代理成效更佳
-
-### 尋找合格專利師
-
-- [中華民國專利師公會會員查詢](https://www.paa.org.tw/)
-- [智慧財產局專利申請資訊](https://www.tipo.gov.tw/tw/mp-1.html)
-- [TIPO 專利e申請服務](https://efile.tipo.gov.tw/)
-
-> 本系統評估**僅供參考**，不構成法律意見。最終申請決策與文件責任由申請人自行承擔。
+### 資源連結
+- [中華民國專利師公會](https://www.paa.org.tw/)
+- [智慧財產局](https://www.tipo.gov.tw/)
+- [TIPO 專利e申請](https://efile.tipo.gov.tw/)
 """)
 
-        gr.Markdown("---")
-        gr.Markdown(
-            "<center>專利任意門 v1.0 ｜ 2026 NextWave AI法創黑客松 ｜ 多拉AI夢團隊</center>"
-            "<center>本工具採地端離線推論，草稿內容不會上傳至任何外部伺服器。</center>"
-        )
+            # ────────────────────────────────────────────────
+            #  頁籤二：法規問答（RAG）
+            # ────────────────────────────────────────────────
+            with gr.TabItem("🔎 法規問答（RAG）"):
+
+                gr.Markdown("""
+### 📚 法規問答
+直接用自然語言詢問專利法、施行細則與審查基準，系統從資料庫找出相關法條後回答。
+""")
+
+                # 資料庫狀態
+                db_status = gr.Markdown(value=get_db_status())
+
+                with gr.Row():
+                    with gr.Column(scale=3):
+
+                        # 對話框
+                        chatbot = gr.Chatbot(
+                            label="法規問答對話",
+                            height=450,
+                        )
+
+                        with gr.Row():
+                            question_input = gr.Textbox(
+                                label="輸入問題",
+                                placeholder="例如：附屬項引用應該用阿拉伯數字還是中文數字？",
+                                lines=2,
+                                scale=4,
+                            )
+                            ask_btn = gr.Button("送出", variant="primary", scale=1)
+
+                        with gr.Row():
+                            use_llm_toggle = gr.Checkbox(
+                                label="🤖 使用本地 LLM 回答（需先安裝 Ollama + qwen2.5:7b）",
+                                value=False,
+                                info="關閉時直接顯示原文法條片段，開啟時由 AI 整合後回答",
+                            )
+                            clear_btn = gr.Button("🗑️ 清除對話", size="sm")
+
+                    with gr.Column(scale=1):
+                        gr.Markdown("#### 💡 常見問題範例")
+                        for eq in EXAMPLE_QUESTIONS:
+                            ex_btn = gr.Button(eq, size="sm", variant="secondary")
+                            ex_btn.click(
+                                fn=on_example_click,
+                                inputs=[gr.State(eq)],
+                                outputs=[question_input],
+                            )
+
+                # 引用來源
+                with gr.Accordion("📄 引用來源", open=False):
+                    sources_output = gr.Markdown("（尚未查詢）")
+
+                gr.Markdown("""
+---
+> **使用說明**
+> - **不開 LLM**：直接顯示資料庫中最相關的原文法條片段（速度快，100% 無幻覺）
+> - **開啟 LLM**：由本地 AI 整合法條後給出完整解釋（需先執行 `ollama pull qwen2.5:7b`）
+> - 所有查詢完全在本機執行，不上傳任何資料
+""")
+
+            # ────────────────────────────────────────────────
+            #  頁籤三：使用說明
+            # ────────────────────────────────────────────────
+            with gr.TabItem("ℹ️ 使用說明"):
+                gr.Markdown("""
+## 🚪 專利任意門 使用說明
+
+### 功能總覽
+
+| 功能 | 位置 | 說明 |
+|------|------|------|
+| 三類專利選型導引 | 撰寫助手 | 發明／新型／設計差異比較與模板載入 |
+| 即時規則引擎偵錯 | 撰寫助手 | 標號衝突、段落缺漏、請求項語法即時攔截 |
+| 相似前案推送 | 撰寫助手 | 輸入草稿自動搜尋相似示範前案 |
+| 三要件風險燈號 | 撰寫助手 | 完稿後產業利用性/新穎性/進步性評估 |
+| 改請建議 | 撰寫助手 | 偵測類型選錯並建議改請或一案兩請 |
+| **法規問答** | **法規問答（RAG）** | **直接用自然語言查詢法條與審查基準** |
+
+### 法規問答啟用步驟
+
+1. 在終端機執行：
+   ```
+   python build_db.py
+   ```
+   （首次約需 10~15 分鐘，之後無需重複執行）
+
+2. 若要啟用 AI 整合回答，安裝 Ollama：
+   - 下載：https://ollama.com/download
+   - 下載模型：`ollama pull qwen2.5:7b`（約 4.7GB）
+
+3. 重新啟動 app.py 後切換至「法規問答」頁籤
+
+### 資料來源
+- 中華民國《專利法》
+- 《專利法施行細則》
+- 智慧局審查基準（第一～五篇）
+- 專利申請書格式說明
+
+### 隱私保護
+本工具完全在本機執行，草稿與問答內容**不會**上傳至任何外部伺服器。
+""")
 
         # ══════════════════════════════════════════════════════
         #  事件綁定
         # ══════════════════════════════════════════════════════
 
-        # 選擇專利類型 → 更新說明
-        patent_choice.change(
-            fn=on_patent_type_change,
-            inputs=[patent_choice],
-            outputs=[patent_info_md, draft_text],
-        )
+        # 撰寫助手
+        patent_choice.change(fn=on_patent_type_change, inputs=[patent_choice], outputs=[patent_info_md, draft_text])
+        load_btn.click(fn=on_load_template, inputs=[patent_choice, draft_text], outputs=[draft_text])
+        draft_text.change(fn=on_realtime_check, inputs=[patent_choice, draft_text], outputs=[issues_output, prior_art_realtime])
+        draft_text.change(fn=lambda t: f"字數：{len(t.replace(chr(10),'').replace(' ',''))}", inputs=[draft_text], outputs=[word_count])
+        patent_choice.change(fn=on_copy_suggestion, inputs=[patent_choice], outputs=[suggestions_md])
+        analyze_btn.click(fn=on_full_analysis, inputs=[patent_choice, draft_text], outputs=[risk_output, reclassify_output])
 
-        # 載入模板按鈕
-        load_btn.click(
-            fn=on_load_template,
-            inputs=[patent_choice, draft_text],
-            outputs=[draft_text],
+        # 法規問答
+        ask_btn.click(
+            fn=on_rag_ask,
+            inputs=[question_input, use_llm_toggle, chatbot],
+            outputs=[chatbot, question_input, sources_output],
         )
-
-        # 即時偵錯（每次輸入觸發）
-        draft_text.change(
-            fn=on_realtime_check,
-            inputs=[patent_choice, draft_text],
-            outputs=[issues_output, prior_art_realtime],
+        question_input.submit(
+            fn=on_rag_ask,
+            inputs=[question_input, use_llm_toggle, chatbot],
+            outputs=[chatbot, question_input, sources_output],
         )
+        clear_btn.click(fn=lambda: ([], "（尚未查詢）"), outputs=[chatbot, sources_output])
 
-        # 字數統計
-        draft_text.change(
-            fn=lambda t: f"字數：{len(t.replace(chr(10),'').replace(' ',''))}",
-            inputs=[draft_text],
-            outputs=[word_count],
-        )
-
-        # 合規句型隨類型更新
-        patent_choice.change(
-            fn=on_copy_suggestion,
-            inputs=[patent_choice],
-            outputs=[suggestions_md],
-        )
-
-        # 完稿分析按鈕
-        analyze_btn.click(
-            fn=on_full_analysis,
-            inputs=[patent_choice, draft_text],
-            outputs=[risk_output, reclassify_output],
+        gr.Markdown(
+            "<center style='color:#9ca3af;font-size:0.85em'>專利任意門 v2.0 ｜ 2026 NextWave AI法創黑客松 ｜ 多拉AI夢團隊</center>"
         )
 
     return demo
@@ -296,12 +370,11 @@ def build_app():
 # ══════════════════════════════════════════════════════════════
 #  進入點
 # ══════════════════════════════════════════════════════════════
-
 if __name__ == "__main__":
     app = build_app()
     app.launch(
         server_name="0.0.0.0",
         server_port=7860,
-        share=True,   # 產生 gradio.live 公開連結，任何人都能連
+        share=False,
         show_error=True,
     )
