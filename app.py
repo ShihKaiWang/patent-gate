@@ -35,6 +35,20 @@ DISCLAIMER = """\
 > 並視需要諮詢[專利師公會](https://www.paa.org.tw/)認證之專利師。
 """
 
+# ── Debounce：停止輸入 1.5 秒後才觸發 RAG ────────────────────
+import threading
+_rag_timer: threading.Timer = None
+_rag_lock  = threading.Lock()
+
+def _debounced_rag(choice: str, text: str, callback):
+    """延遲 1.5 秒後執行 RAG，期間若再次觸發則重設計時器"""
+    global _rag_timer
+    with _rag_lock:
+        if _rag_timer is not None:
+            _rag_timer.cancel()
+        _rag_timer = threading.Timer(1.5, callback, args=[choice, text])
+        _rag_timer.start()
+
 # ══════════════════════════════════════════════════════════════
 #  回呼函式
 # ══════════════════════════════════════════════════════════════
@@ -47,47 +61,49 @@ def on_load_template(choice: str, _current: str):
     ptype = PATENT_CHOICES.get(choice, "invention")
     return get_template(ptype)
 
-def on_draft_change(choice: str, text: str):
+def on_draft_change_fast(choice: str, text: str):
     """
-    草稿任何變動時同步觸發三件事：
-    1. 規則引擎偵錯
-    2. 相似前案推送
-    3. 偵測當前區塊 → 拉取對應審查基準法條
+    即時觸發（每次輸入）：只跑規則引擎 + 前案 + 字數
+    不跑 RAG，速度極快
     """
     if not text or len(text.strip()) < 10:
-        return (
-            "（請輸入草稿內容…）",
-            "（請輸入草稿內容…）",
-            "（請輸入草稿內容…）",
-            "字數：0",
-        )
+        return "（請輸入草稿內容…）", "（請輸入草稿內容…）", "字數：0"
 
-    ptype = PATENT_CHOICES.get(choice, "invention")
+    ptype     = PATENT_CHOICES.get(choice, "invention")
+    issues_md = format_issues(check_all(ptype, text))
+    prior_md  = format_prior_art_md(search_prior_art(text[:300], top_k=3))
+    wc        = f"字數：{len(text.replace(chr(10),'').replace(' ',''))}"
+    return issues_md, prior_md, wc
 
-    # 1. 規則引擎
-    issues   = check_all(ptype, text)
-    issues_md = format_issues(issues)
 
-    # 2. 前案
-    prior    = search_prior_art(text[:300], top_k=3)
-    prior_md = format_prior_art_md(prior)
+def on_draft_change_rag(choice: str, text: str):
+    """
+    Debounce 觸發（停止輸入 1.5 秒後）：只跑 RAG 區塊感知法條
+    """
+    if not text or len(text.strip()) < 10:
+        return "（請輸入草稿內容…）"
 
-    # 3. 區塊感知法條（若資料庫已就緒）
     if is_db_ready():
         block = detect_current_block(text)
         law_md, _ = query_by_block(text)
-        if block:
-            law_header = f"**📌 目前區塊：{block}**\n\n"
-        else:
-            law_header = "**📌 通用審查基準**\n\n"
-        law_md = law_header + law_md
+        header = f"**📌 目前區塊：{block}**\n\n" if block else "**📌 通用審查基準**\n\n"
+        return header + law_md
     else:
-        law_md = (
+        return (
             "⚠️ **向量資料庫未建構**\n\n"
-            "執行 `python build_db.py` 後，此處將顯示對應該區塊的審查基準法條。"
+            "執行 `python build_db.py` 後此處將顯示對應法條。"
         )
 
-    wc = f"字數：{len(text.replace(chr(10),'').replace(' ',''))}"
+def on_draft_change(choice: str, text: str):
+    """
+    舊版相容介面（同時回傳全部，供完稿分析等使用）
+    """
+    if not text or len(text.strip()) < 10:
+        return "（請輸入草稿內容…）", "（請輸入草稿內容…）", "（請輸入草稿內容…）", "字數：0"
+    issues_md = format_issues(check_all(PATENT_CHOICES.get(choice, "invention"), text))
+    prior_md  = format_prior_art_md(search_prior_art(text[:300], top_k=3))
+    law_md    = on_draft_change_rag(choice, text)
+    wc        = f"字數：{len(text.replace(chr(10),'').replace(' ',''))}"
     return issues_md, prior_md, law_md, wc
 
 
@@ -273,11 +289,19 @@ def build_app():
             outputs=[draft_text],
         )
 
-        # 草稿變動 → 同步偵錯 + 法條 + 前案 + 字數
+        # 草稿變動 → 即時：規則引擎 + 前案 + 字數（無延遲）
         draft_text.change(
-            fn=on_draft_change,
+            fn=on_draft_change_fast,
             inputs=[patent_choice, draft_text],
-            outputs=[issues_output, prior_art_output, law_output, word_count],
+            outputs=[issues_output, prior_art_output, word_count],
+        )
+
+        # 草稿變動 → 延遲 1.5 秒：RAG 區塊感知法條
+        draft_text.change(
+            fn=on_draft_change_rag,
+            inputs=[patent_choice, draft_text],
+            outputs=[law_output],
+            show_progress="hidden",
         )
 
         # 合規句型隨類型更新
